@@ -1,423 +1,155 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TFile } from 'obsidian';
+import { appendAutoSortActionRecord, loadAutoSortHistory, type AutoSortActionRecord } from '../src/utils/autoSortHistory';
+import { undoLastAutoSortRun } from '../src/undoAutoSort';
+import { logOperation } from '../src/utils/operationLog';
 
-const mockGetLastUndoable = vi.fn();
-const mockMarkUndone = vi.fn();
-const mockLogOperation = vi.fn();
+vi.mock('../src/utils/operationLog', () => ({ logOperation: vi.fn().mockResolvedValue(undefined) }));
 
-vi.mock('../src/utils/autoSortHistory', () => ({
-  getLastUndoableAutoSortRun: mockGetLastUndoable,
-  markAutoSortRunUndone: mockMarkUndone,
-}));
+const now = Date.now();
 
-vi.mock('../src/utils/operationLog', () => ({
-  logOperation: mockLogOperation,
-}));
-
-vi.mock('../src/i18n', () => ({
-  t: (key: string, params?: Record<string, unknown>) => {
-    const messages: Record<string, string> = {
-      'notice.undoNoRun': 'Inbox Curator: No auto-sort run to undo.',
-      'notice.undoSuccess': `Inbox Curator: Restored ${params?.count} notes from the last auto-sort run.`,
-      'notice.undoPartial': `Inbox Curator: Restored ${params?.restored} notes. ${params?.skipped} could not be restored. See operation log.`,
-      'notice.undoFailed': 'Inbox Curator: Auto-sort undo failed. See operation log.',
-    };
-    return messages[key] || key;
-  },
-}));
-
-function makeMockFile(path: string): TFile {
-  const file = new TFile();
-  file.path = path;
-  file.extension = path.endsWith('.md') ? 'md' : '';
-  return file;
+function record(overrides: Partial<AutoSortActionRecord> = {}): AutoSortActionRecord {
+  return {
+    runId: 'run-1',
+    timestamp: now,
+    action: 'archive',
+    sourcePath: 'Inbox/a.md',
+    destinationPath: 'Archive/a.md',
+    reviewMode: 'standard',
+    parseStatus: 'parsed',
+    confidence: 'high',
+    reliabilityLabel: 'high',
+    identity: { ctime: 100 },
+    ...overrides,
+  };
 }
 
 function createMockApp() {
-  const vaultFiles = new Map<string, TFile>();
-
+  const files = new Map<string, TFile>();
+  const adapterFiles = new Map<string, string>();
+  const adapter = {
+    exists: vi.fn(async (path: string) => adapterFiles.has(path)),
+    read: vi.fn(async (path: string) => {
+      if (!adapterFiles.has(path)) throw new Error('Missing history file');
+      return adapterFiles.get(path)!;
+    }),
+    write: vi.fn(async (path: string, content: string) => { adapterFiles.set(path, content); }),
+    mkdir: vi.fn(async (path: string) => { adapterFiles.set(path, ''); }),
+  };
   const app = {
     vault: {
-      getAbstractFileByPath: vi.fn((path: string) => vaultFiles.get(path) ?? null),
-      getMarkdownFiles: vi.fn(() => Array.from(vaultFiles.values())),
+      adapter,
+      getAbstractFileByPath: vi.fn((path: string) => files.get(path) ?? null),
+      getMarkdownFiles: vi.fn(() => [...files.values()]),
     },
     fileManager: {
-      renameFile: vi.fn(async (file: TFile, newPath: string) => {
-        // Simulate rename by updating the file map
-        for (const [path, f] of vaultFiles) {
-          if (f === file) {
-            vaultFiles.delete(path);
-            f.path = newPath;
-            vaultFiles.set(newPath, f);
-            break;
-          }
-        }
+      renameFile: vi.fn(async (file: TFile, destination: string) => {
+        if (files.has(destination)) throw new Error('Destination already exists');
+        files.delete(file.path);
+        file.path = destination;
+        files.set(destination, file);
       }),
     },
   };
-
-  function addFile(path: string): TFile {
-    const f = makeMockFile(path);
-    vaultFiles.set(path, f);
-    return f;
+  function addFile(path: string, ctime = 100): TFile {
+    const file = new TFile();
+    file.path = path;
+    file.extension = 'md';
+    file.stat = { ctime, mtime: ctime, size: 1 };
+    files.set(path, file);
+    return file;
   }
-
-  return { app, addFile };
+  return { app: app as never, files, addFile, adapter };
 }
 
 describe('undoLastAutoSortRun', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+  beforeEach(() => vi.clearAllMocks());
 
-  it('returns null when no undoable run exists', async () => {
-    mockGetLastUndoable.mockResolvedValue(null);
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    const result = await undoLastAutoSortRun({} as any);
-
-    expect(result).toBeNull();
-  });
-
-  it('restores files from destination back to source', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-1',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-1',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Archive/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-      ],
-    });
-
-    const { app, addFile } = createMockApp();
-    addFile('Archive/test.md');
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    const result = await undoLastAutoSortRun(app);
-
-    expect(result).not.toBeNull();
-    expect(result!.restoredCount).toBe(1);
-    expect(mockMarkUndone).toHaveBeenCalledWith(app, 'run-1');
-    expect(app.fileManager.renameFile).toHaveBeenCalledTimes(1);
-  });
-
-  it('restores delete_candidate files from quarantine back to source', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-delete-candidate',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-delete-candidate',
-          timestamp: Date.now() - 1000,
-          action: 'delete_candidate',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Delete Candidates/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'medium',
-          reliabilityLabel: 'medium',
-        },
-      ],
-    });
-
-    const { app, addFile } = createMockApp();
-    addFile('Delete Candidates/test.md');
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    const result = await undoLastAutoSortRun(app);
-
-    expect(result).not.toBeNull();
-    expect(result!.restoredCount).toBe(1);
-    expect(app.fileManager.renameFile).toHaveBeenCalledWith(
-      expect.objectContaining({ path: 'Inbox/test.md' }),
-      'Inbox/test.md',
-    );
-    expect(mockMarkUndone).toHaveBeenCalledWith(app, 'run-delete-candidate');
-  });
-
-  it('processes actions in reverse order', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-2',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-2',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/a.md',
-          destinationPath: 'Archive/a.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-        {
-          runId: 'run-2',
-          timestamp: Date.now() - 500,
-          action: 'read_later',
-          sourcePath: 'Inbox/b.md',
-          destinationPath: 'Read Later/b.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'medium',
-          reliabilityLabel: 'medium',
-        },
-      ],
-    });
-
-    const { app, addFile } = createMockApp();
-    addFile('Archive/a.md');
-    addFile('Read Later/b.md');
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    const result = await undoLastAutoSortRun(app);
-
-    expect(result).not.toBeNull();
-    expect(result!.restoredCount).toBe(2);
-
-    // Actions processed in reverse: b.md first, then a.md
-    const renameCalls = vi.mocked(app.fileManager.renameFile).mock.calls;
-    expect(renameCalls[0][1]).toBe('Inbox/b.md');
-    expect(renameCalls[1][1]).toBe('Inbox/a.md');
-  });
-
-  it('renames file when source path already exists', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-3',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-3',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Archive/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-      ],
-    });
-
-    const { app, addFile } = createMockApp();
-    addFile('Archive/test.md');
-    addFile('Inbox/test.md'); // source already occupied
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    const result = await undoLastAutoSortRun(app);
-
-    expect(result).not.toBeNull();
-    expect(result!.restoredCount).toBe(1);
-    const renameCall = vi.mocked(app.fileManager.renameFile).mock.calls[0];
-    expect(renameCall[1]).toBe('Inbox/test (restored).md');
-  });
-
-  it('skips when destination does not exist', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-4',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-4',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Archive/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-      ],
-    });
-
+  it('returns null when there is no recorded move', async () => {
     const { app } = createMockApp();
+    expect(await undoLastAutoSortRun(app)).toBeNull();
+  });
 
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
+  it('restores a matching note and records a completed run', async () => {
+    const { app, addFile, files } = createMockApp();
+    const original = addFile('Archive/a.md');
+    await appendAutoSortActionRecord(app, record());
+
     const result = await undoLastAutoSortRun(app);
-
-    expect(result).not.toBeNull();
-    expect(result!.restoredCount).toBe(0);
-    expect(result!.skippedCount).toBe(1);
+    expect(result).toMatchObject({ restoredCount: 1, remainingCount: 0 });
+    expect(files.get('Inbox/a.md')).toBe(original);
+    expect((await loadAutoSortHistory(app)).runs[0]).toMatchObject({ undone: true, lastUndoStatus: 'complete' });
+    expect(await undoLastAutoSortRun(app)).toBeNull();
   });
 
-  it('continues restoring other files when one fails', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-5',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-5',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/a.md',
-          destinationPath: 'Archive/a.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-        {
-          runId: 'run-5',
-          timestamp: Date.now() - 500,
-          action: 'read_later',
-          sourcePath: 'Inbox/b.md',
-          destinationPath: 'Read Later/b.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'medium',
-          reliabilityLabel: 'medium',
-        },
-      ],
-    });
+  it('does not move a replacement note and leaves a mismatch retryable', async () => {
+    const { app, addFile, files } = createMockApp();
+    const replacement = addFile('Archive/a.md', 999);
+    await appendAutoSortActionRecord(app, record());
 
-    const { app, addFile } = createMockApp();
-    addFile('Archive/a.md');
-    // b's destination doesn't exist - should be skipped
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
     const result = await undoLastAutoSortRun(app);
-
-    expect(result).not.toBeNull();
-    expect(result!.restoredCount).toBe(1); // a restored
-    expect(result!.skippedCount).toBe(1); // b skipped
+    expect(result).toMatchObject({ restoredCount: 0, skippedCount: 1, remainingCount: 1 });
+    expect(files.get('Archive/a.md')).toBe(replacement);
+    expect(app.fileManager.renameFile).not.toHaveBeenCalled();
+    expect((await loadAutoSortHistory(app)).runs[0].undone).toBeFalsy();
+    expect(logOperation).toHaveBeenCalledWith(app, expect.objectContaining({
+      event: 'auto_sort_undo_failed',
+      details: expect.objectContaining({ skippedReasons: expect.stringContaining('Archive/a.md') }),
+    }));
   });
 
-  it('marks run as undone after processing', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-6',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-6',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Archive/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-      ],
-    });
+  it('skips an unverifiable legacy record once and allows an older run to be undone', async () => {
+    const { app, addFile, files } = createMockApp();
+    const older = addFile('Archive/old.md', 200);
+    const legacy = addFile('Archive/a.md', 100);
+    await appendAutoSortActionRecord(app, record({
+      runId: 'older', timestamp: now - 100,
+      sourcePath: 'Inbox/old.md', destinationPath: 'Archive/old.md', identity: { ctime: 200 },
+    }));
+    await appendAutoSortActionRecord(app, record({ runId: 'legacy', identity: undefined }));
 
-    const { app, addFile } = createMockApp();
-    addFile('Archive/test.md');
+    const first = await undoLastAutoSortRun(app);
+    expect(first).toMatchObject({ restoredCount: 0, skippedCount: 1, remainingCount: 0 });
+    expect(files.get('Archive/a.md')).toBe(legacy);
+    const history = await loadAutoSortHistory(app);
+    expect(history.runs.find((run) => run.runId === 'legacy')?.actions[0].unrestorableReason).toBe('missing_identity');
+    expect(history.runs.find((run) => run.runId === 'legacy')?.undone).toBe(true);
 
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    await undoLastAutoSortRun(app);
-
-    expect(mockMarkUndone).toHaveBeenCalledWith(app, 'run-6');
+    const second = await undoLastAutoSortRun(app);
+    expect(second?.restoredCount).toBe(1);
+    expect(files.get('Inbox/old.md')).toBe(older);
   });
 
-  it('does not undo already undone runs (handled by getLastUndoableAutoSortRun)', async () => {
-    // This test verifies that getLastUndoableAutoSortRun filters undone runs
-    // The function being tested relies on the history utility for this
-    mockGetLastUndoable.mockResolvedValue(null);
+  it('retries only unresolved actions in a partially restored run', async () => {
+    const { app, addFile, files } = createMockApp();
+    const first = addFile('Archive/a.md');
+    await appendAutoSortActionRecord(app, record());
+    await appendAutoSortActionRecord(app, record({
+      timestamp: now + 1, action: 'read_later', sourcePath: 'Inbox/b.md',
+      destinationPath: 'Read Later/b.md', identity: { ctime: 200 },
+    }));
 
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    const result = await undoLastAutoSortRun({} as any);
+    const partial = await undoLastAutoSortRun(app);
+    expect(partial).toMatchObject({ restoredCount: 1, skippedCount: 1, remainingCount: 1 });
+    expect(files.get('Inbox/a.md')).toBe(first);
 
-    expect(result).toBeNull();
-    expect(mockMarkUndone).not.toHaveBeenCalled();
+    const second = addFile('Read Later/b.md', 200);
+    const retried = await undoLastAutoSortRun(app);
+    expect(retried).toMatchObject({ restoredCount: 1, remainingCount: 0 });
+    expect(app.fileManager.renameFile).toHaveBeenCalledTimes(2);
+    expect(files.get('Inbox/b.md')).toBe(second);
+    expect((await loadAutoSortHistory(app)).runs[0].undone).toBe(true);
   });
 
-  it('logs operation result on success', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-7',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-7',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Archive/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-      ],
-    });
+  it('keeps quarantine moves restorable with identity and uses a restored name on conflict', async () => {
+    const { app, addFile, files } = createMockApp();
+    const quarantined = addFile('Delete Candidates/a.md', 300);
+    addFile('Inbox/a.md', 400);
+    await appendAutoSortActionRecord(app, record({
+      action: 'delete_candidate', destinationPath: 'Delete Candidates/a.md', identity: { ctime: 300 },
+    }));
 
-    const { app, addFile } = createMockApp();
-    addFile('Archive/test.md');
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    await undoLastAutoSortRun(app);
-
-    expect(mockLogOperation).toHaveBeenCalledWith(
-      app,
-      expect.objectContaining({
-        event: 'auto_sort_undo_completed',
-        level: 'INFO',
-      }),
-    );
-  });
-
-  it('logs operation result on partial success', async () => {
-    mockGetLastUndoable.mockResolvedValue({
-      runId: 'run-8',
-      timestamp: Date.now() - 1000,
-      source: 'auto-create',
-      actions: [
-        {
-          runId: 'run-8',
-          timestamp: Date.now() - 1000,
-          action: 'archive',
-          sourcePath: 'Inbox/test.md',
-          destinationPath: 'Archive/test.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'high',
-          reliabilityLabel: 'high',
-        },
-        {
-          runId: 'run-8',
-          timestamp: Date.now() - 500,
-          action: 'read_later',
-          sourcePath: 'Inbox/b.md',
-          destinationPath: 'Read Later/b.md',
-          reviewMode: 'standard',
-          parseStatus: 'parsed',
-          confidence: 'medium',
-          reliabilityLabel: 'medium',
-        },
-      ],
-    });
-
-    const { app, addFile } = createMockApp();
-    addFile('Archive/test.md');
-
-    const { undoLastAutoSortRun } = await import('../src/undoAutoSort');
-    await undoLastAutoSortRun(app);
-
-    expect(mockLogOperation).toHaveBeenCalledWith(
-      app,
-      expect.objectContaining({
-        event: 'auto_sort_undo_partial',
-        level: 'WARN',
-      }),
-    );
+    expect((await undoLastAutoSortRun(app))?.restoredCount).toBe(1);
+    expect(files.get('Inbox/a (restored).md')).toBe(quarantined);
   });
 });

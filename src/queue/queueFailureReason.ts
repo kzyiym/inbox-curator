@@ -21,6 +21,7 @@ export type QueueFailureReasonCode =
   | 'file_missing'
   | 'auto_execute_failed'
   | 'marker_restore_failed'
+  | 'history_persist_failed'
   | 'internal_error'
   | 'unknown';
 

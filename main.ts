@@ -28,7 +28,11 @@ import { t } from './src/i18n';
 import { clearSessionApiKeys, getApiKey, hasApiKey } from './src/secrets';
 import { logError } from './src/utils/errorLog';
 import { logOperation } from './src/utils/operationLog';
-import { appendAutoSortActionRecord, type AutoSortActionRecord } from './src/utils/autoSortHistory';
+import {
+  appendAutoSortActionRecord,
+  captureAutoSortIdentity,
+  type AutoSortActionRecord,
+} from './src/utils/autoSortHistory';
 import { undoLastAutoSortRun } from './src/undoAutoSort';
 import { setLogLevelGetter } from './src/utils/logFiles';
 import { resolveReviewContextBudget } from './src/utils/contentFilter';
@@ -82,6 +86,12 @@ export default class InboxCuratorPlugin extends Plugin {
   private reviewRateLimiter = new ReviewRateLimiter();
   private readonly automaticReviewTimers = new Map<string, number>();
   private readonly fileSkipCache = new Map<string, FileSkipCacheEntry>();
+  // URL-only notes that a background review could not fetch. Keyed by path with
+  // the source mtime at the time of classification. While the mtime is
+  // unchanged, automatic (create/modify/polling) enqueues are skipped so
+  // polling does not loop on a note that needs a manual, fetch-enabled review.
+  // Editing the note changes the mtime and re-enables automatic processing.
+  private readonly backgroundUrlOnlyAwaitSkipCache = new Map<string, number>();
   private pollingIntervalId: number | null = null;
   private pollingInProgress = false;
   // Processing marker renames are UI-only file-name changes.
@@ -212,6 +222,7 @@ export default class InboxCuratorPlugin extends Plugin {
     }));
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
       this.fileSkipCache.delete(oldPath);
+      this.backgroundUrlOnlyAwaitSkipCache.delete(oldPath);
       this.processingMarkerRenameSkipCache.delete(oldPath);
       if (file instanceof TFile) {
         this.processingMarkerRenameSkipCache.delete(file.path);
@@ -219,6 +230,7 @@ export default class InboxCuratorPlugin extends Plugin {
     }));
     this.registerEvent(this.app.vault.on('delete', (file) => {
       this.fileSkipCache.delete(file.path);
+      this.backgroundUrlOnlyAwaitSkipCache.delete(file.path);
     }));
 
     this.addSettingTab(new InboxCuratorSettingTab(this.app, this));
@@ -385,6 +397,7 @@ export default class InboxCuratorPlugin extends Plugin {
     this.reviewQueue?.stop();
     this.reviewRateLimiter.reset();
     this.fileSkipCache.clear();
+    this.backgroundUrlOnlyAwaitSkipCache.clear();
     clearSessionApiKeys();
     this.finishProcessing();
     void this.cleanupOwnedProcessingMarkers();
@@ -727,14 +740,17 @@ export default class InboxCuratorPlugin extends Plugin {
       };
     }
 
-    const isBackgroundAutoJob = !this.processingInProgress &&
-      (job.source === 'auto-create' || job.source === 'auto-modify' || job.source === 'polling');
+    // The job source, not the status of an unrelated manual batch, determines
+    // whether remote URL fetching and Codex CLI background opt-in are allowed.
+    const isBackgroundAutoJob = job.source === 'auto-create' ||
+      job.source === 'auto-modify' || job.source === 'polling';
 
     let originalPath: string | undefined;
+    let awaitingManualReview = false;
     // Experimental: prefix file name with a marker during background auto-review.
     // Both original and new paths are added to the skip cache before/after rename
     // so Obsidian rename/modify events from this change do not trigger another review.
-    if (isBackgroundAutoJob && this.settings.showProcessingMarkerInFileName) {
+    if (isBackgroundAutoJob && !this.processingInProgress && this.settings.showProcessingMarkerInFileName) {
       originalPath = file.path;
       this.processingMarkerRenameSkipCache.add(originalPath);
       const dir = originalPath.substring(0, originalPath.lastIndexOf('/') + 1);
@@ -755,6 +771,30 @@ export default class InboxCuratorPlugin extends Plugin {
         return { status: 'cancelled', error: 'Plugin unloaded' };
       }
       if (result.ok === false) {
+        // Background reviews never fetch remote URLs. A URL-only note therefore
+        // cannot be reviewed automatically; classify it as awaiting manual
+        // review instead of a generic failure, and suppress repeated automatic
+        // attempts until the note changes or a manual review runs.
+        if (isBackgroundAutoJob && result.errorCode === 'awaiting_manual_review') {
+          awaitingManualReview = true;
+          this.backgroundUrlOnlyAwaitSkipCache.set(job.notePath, file.stat.mtime);
+          void logOperation(this.app, {
+            timestamp: new Date().toISOString(),
+            level: 'INFO',
+            event: 'review_awaiting_manual_review',
+            operationId: job.operationId,
+            notePath: file.path,
+            provider: this.settings.provider,
+            model: this.settings.model,
+            stage: result.stage,
+            message: result.error ?? 'URL-only note requires a manual review to fetch remote content.',
+          });
+          return {
+            status: 'awaiting_manual_review',
+            error: result.error,
+            retryable: false,
+          };
+        }
         void logError(this.app, 'ERROR', 'Inbox Curator: Review pipeline failed', {
           provider: this.settings.provider,
           model: this.settings.model,
@@ -874,6 +914,11 @@ export default class InboxCuratorPlugin extends Plugin {
           };
         }
 
+        // Bind execution to the action that actually passed the automatic-action
+        // decision above. The source-hash check intentionally ignores ai_review_
+        // fields, so without this a frontmatter-only change between review and
+        // execution (for example archive -> delete_candidate) could otherwise
+        // move the file with an action that never cleared the automatic gate.
         const actionResult = await executeProposedAction(this.app, file, {
           outputFolder: this.settings.reviewOutputFolder,
           readLaterFolder: this.settings.readLaterFolder,
@@ -882,6 +927,8 @@ export default class InboxCuratorPlugin extends Plugin {
           skipConfirmation: true,
           automatic: true,
           suggestedFolderBasePath: this.settings.suggestedFolderBasePath,
+          expectedAction: reviewAction,
+          allowedActions: getAllowedReviewActions(this.settings),
         });
         if (this.isUnloaded) {
           return { status: 'cancelled', error: 'Plugin unloaded' };
@@ -895,6 +942,9 @@ export default class InboxCuratorPlugin extends Plugin {
             sourcePath: actionSourcePath,
             destinationPath: actionResult.destinationPath,
             error: actionResult.status !== 'executed' ? actionResult.error : undefined,
+            ...(actionResult.status === 'executed' && actionResult.actionTaken
+              ? { executedAction: actionResult.actionTaken }
+              : {}),
           }, result.reviewResult.promptLanguage);
         } catch (appendErr) {
           const appendErrorMessage = appendErr instanceof Error ? appendErr.message : String(appendErr);
@@ -948,6 +998,7 @@ export default class InboxCuratorPlugin extends Plugin {
             details: {
               runId: job.runId,
               action: reviewAction,
+              currentAction: actionResult.action ?? null,
               destinationPath: actionResult.destinationPath ?? null,
               reasonCode: 'skipped',
             },
@@ -959,18 +1010,78 @@ export default class InboxCuratorPlugin extends Plugin {
           };
         }
 
+        const recordedAction: AutoSortActionRecord['action'] =
+          actionResult.actionTaken === 'archive' ||
+          actionResult.actionTaken === 'read_later' ||
+          actionResult.actionTaken === 'task' ||
+          actionResult.actionTaken === 'delete_candidate'
+            ? actionResult.actionTaken
+            : (reviewAction as AutoSortActionRecord['action']);
+
+        const recordedDestination = actionResult.destinationPath ?? actionSourcePath;
+        const recordedDestinationFile = this.app.vault.getAbstractFileByPath(recordedDestination);
+        // Await durable persistence before reporting the move as executed so an
+        // immediate Undo cannot run before this action is recorded.
+        try {
+          await appendAutoSortActionRecord(this.app, {
+            runId: job.runId,
+            timestamp: Date.now(),
+            action: recordedAction,
+            sourcePath: actionSourcePath,
+            destinationPath: recordedDestination,
+            reviewMode: this.settings.reviewMode,
+            parseStatus: parseStatus,
+            confidence: effectiveConfidence,
+            reliabilityLabel: reliabilityLabel,
+            identity: recordedDestinationFile instanceof TFile
+              ? captureAutoSortIdentity(recordedDestinationFile)
+              : undefined,
+          });
+        } catch (historyErr) {
+          const historyErrorMessage = historyErr instanceof Error ? historyErr.message : String(historyErr);
+          void logError(this.app, 'WARN', 'Inbox Curator: Failed to save auto-sort history', {
+            error: historyErrorMessage,
+            notePath: file.path,
+            actionType: reviewAction,
+          });
+          void logOperation(this.app, {
+            timestamp: new Date().toISOString(),
+            level: 'WARN',
+            event: 'auto_sort_history_append_failed',
+            operationId: job.operationId,
+            notePath: file.path,
+            actionType: reviewAction,
+            message: historyErrorMessage,
+            details: {
+              runId: job.runId,
+              action: reviewAction,
+              sourcePath: actionSourcePath,
+              destinationPath: actionResult.destinationPath ?? null,
+              reasonCode: 'history_persist_failed',
+            },
+          });
+          new Notice(t('notice.autoSortHistoryNotRecorded'));
+          return {
+            status: 'failed',
+            error: `Auto-sort history could not be persisted: ${historyErrorMessage}`,
+            retryable: false,
+            reasonCode: 'history_persist_failed',
+          };
+        }
+
         void logOperation(this.app, {
           timestamp: new Date().toISOString(),
           level: 'INFO',
           event: 'auto_sort_executed',
           operationId: job.operationId,
           notePath: file.path,
-          actionType: action,
+          actionType: actionResult.actionTaken ?? action,
           filePath: actionResult.destinationPath,
           message: 'Auto-sort executed',
           details: {
             runId: job.runId,
             action: reviewAction,
+            executedAction: actionResult.actionTaken ?? null,
             sourcePath: actionSourcePath,
             destinationPath: actionResult.destinationPath ?? null,
             reviewMode: this.settings.reviewMode,
@@ -979,22 +1090,6 @@ export default class InboxCuratorPlugin extends Plugin {
             reliabilityLabel,
             reasonCode: 'executed',
           },
-        });
-
-        void appendAutoSortActionRecord(this.app, {
-          runId: job.runId,
-          timestamp: Date.now(),
-          action: reviewAction as AutoSortActionRecord['action'],
-          sourcePath: actionSourcePath,
-          destinationPath: actionResult.destinationPath ?? actionSourcePath,
-          reviewMode: this.settings.reviewMode,
-          parseStatus: parseStatus,
-          confidence: effectiveConfidence,
-          reliabilityLabel: reliabilityLabel,
-        }).catch((err) => {
-          void logError(this.app, 'WARN', 'Inbox Curator: Failed to save auto-sort history', {
-            error: err instanceof Error ? err.message : String(err),
-          });
         });
       } else if (shouldAutoExecute) {
         void logOperation(this.app, {
@@ -1047,6 +1142,11 @@ export default class InboxCuratorPlugin extends Plugin {
         } catch {
           // Best effort cleanup; the explicit cleanup command can recover leftovers.
         }
+      }
+      if (awaitingManualReview && file.path === job.notePath) {
+        // A marker rename may change mtime. Record the restored original path
+        // after cleanup so the next poll still recognizes the unchanged note.
+        this.backgroundUrlOnlyAwaitSkipCache.set(job.notePath, file.stat.mtime);
       }
     }
   }
@@ -1311,6 +1411,16 @@ export default class InboxCuratorPlugin extends Plugin {
         return { accepted: false, skipped: true };
       }
 
+      // A URL-only note that a background job already identified as needing a
+      // manual (fetch-enabled) review is not re-attempted while it is unchanged.
+      const awaitingMtime = this.backgroundUrlOnlyAwaitSkipCache.get(file.path);
+      if (awaitingMtime !== undefined) {
+        if (awaitingMtime === file.stat.mtime) {
+          return { accepted: false, skipped: true };
+        }
+        this.backgroundUrlOnlyAwaitSkipCache.delete(file.path);
+      }
+
       if (await this.shouldSkipWatchedFile(file)) {
         return { accepted: false, skipped: true };
       }
@@ -1348,7 +1458,12 @@ export default class InboxCuratorPlugin extends Plugin {
 
   private attachBackgroundReviewResultLogging(file: TFile, resultPromise: Promise<ReviewJobResult>): void {
     void resultPromise.then((result) => {
-      if (result.status === 'processed' || result.status === 'skipped' || result.status === 'cancelled') {
+      if (
+        result.status === 'processed' ||
+        result.status === 'skipped' ||
+        result.status === 'cancelled' ||
+        result.status === 'awaiting_manual_review'
+      ) {
         return;
       }
 
@@ -2021,7 +2136,25 @@ export default class InboxCuratorPlugin extends Plugin {
       resume: () => queue.resume(),
       cancelPendingJob: (id) => queue.cancelPendingJob(id),
       retryFailed: (notePath, source) => this.retryFailedReview(notePath, source),
+      reviewManually: (notePath) => { void this.reviewAwaitingNote(notePath); },
     }).open();
+  }
+
+  /**
+   * Runs a foreground, fetch-enabled review for a note that a background job
+   * left awaiting manual review (currently URL-only notes). Foreground review
+   * is allowed to fetch the URL, so this is the actionable fix for those notes.
+   */
+  private async reviewAwaitingNote(notePath: string): Promise<void> {
+    const file = this.resolveMarkdownFile(notePath);
+    if (!file) {
+      void logError(this.app, 'WARN', 'Inbox Curator: Awaiting note no longer exists', { notePath });
+      new Notice(t('queue.reviewManuallyMissing'));
+      return;
+    }
+
+    this.backgroundUrlOnlyAwaitSkipCache.delete(file.path);
+    await this.reviewFile(file);
   }
 
   /**
@@ -2102,19 +2235,36 @@ export default class InboxCuratorPlugin extends Plugin {
             taken === 'task' ||
             taken === 'delete_candidate'
           ) {
+            const recordedDestination = actionResult.destinationPath ?? item.notePath;
+            const recordedDestinationFile = this.app.vault.getAbstractFileByPath(recordedDestination);
             await appendAutoSortActionRecord(this.app, {
               runId,
               timestamp: Date.now(),
               action: taken,
               sourcePath: item.notePath,
-              destinationPath: actionResult.destinationPath ?? item.notePath,
+              destinationPath: recordedDestination,
               reviewMode: this.settings.reviewMode,
               parseStatus: 'parsed',
               confidence: item.confidence,
               reliabilityLabel: item.reliabilityLabel,
+              identity: recordedDestinationFile instanceof TFile
+                ? captureAutoSortIdentity(recordedDestinationFile)
+                : undefined,
             }).catch((err) => {
+              const historyErrorMessage = err instanceof Error ? err.message : String(err);
               void logError(this.app, 'WARN', 'Inbox Curator: Failed to save auto-sort history', {
-                error: err instanceof Error ? err.message : String(err),
+                error: historyErrorMessage,
+                notePath: item.notePath,
+                actionType: item.reviewAction,
+              });
+              void logOperation(this.app, {
+                timestamp: new Date().toISOString(),
+                level: 'WARN',
+                event: 'auto_sort_history_append_failed',
+                notePath: item.notePath,
+                actionType: item.reviewAction,
+                message: historyErrorMessage,
+                details: { runId, action: item.reviewAction, source: 'action_review_panel' },
               });
             });
           }

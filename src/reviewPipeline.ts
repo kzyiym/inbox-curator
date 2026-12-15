@@ -1,4 +1,4 @@
-import { App, getLanguage, TFile, normalizePath } from 'obsidian';
+import { App, getLanguage, TFile } from 'obsidian';
 import { parseYamlRecord, stringifyYamlRecord } from './utils/yaml';
 import { arrayBufferToBase64 } from './utils/base64';
 import { getApiKey } from './secrets';
@@ -6,6 +6,7 @@ import { maskBase64 } from './providerClient';
 import { upsertReviewFrontmatter } from './frontmatter';
 import { mapToReviewResult } from './reviewResultMapper';
 import { writeReviewNote, type ReviewNoteWriteResult } from './reviewWriter';
+import { buildReviewOutputPath, hashString } from './reviewPaths';
 import { classifyProviderFailure, postProviderChat } from './providerClient';
 import type {
   ReviewContentType,
@@ -194,6 +195,22 @@ export function isClearlyInsufficientInput(
   return { insufficient: false };
 }
 
+/**
+ * True when a URL-only note was intentionally left unfetched because the review
+ * runs in the background (remote URL fetching disabled). These notes are not
+ * unusable: a foreground manual review can still fetch them. Callers should
+ * surface them as awaiting manual review instead of a generic failure.
+ */
+export function isBackgroundFetchDisabledUrlOnly(
+  modelInput: Pick<ReviewModelInputPayload, 'contentType' | 'fetchStatus' | 'extractionMethod'>,
+): boolean {
+  return (
+    modelInput.contentType === 'url_only' &&
+    modelInput.fetchStatus !== 'success' &&
+    modelInput.extractionMethod === 'background-fetch-disabled'
+  );
+}
+
 type ReviewRawResponse = Record<string, unknown>;
 
 class ReviewPipelineError extends Error {
@@ -280,32 +297,6 @@ function detectUrlOnlyBody(body: string): UrlOnlyDetectionResult {
   };
 }
 
-function buildOutputPath(file: TFile, outputFolder: string, sourcePathOverride?: string): string {
-  const maxBasenameLen = 72;
-  let basename = sourcePathOverride
-    ? (sourcePathOverride.split('/').pop() ?? file.name).replace(/\.md$/i, '')
-    : file.basename;
-
-  if (basename.length > maxBasenameLen) {
-    const chars = Array.from(basename);
-    const shortHash = hashString(basename).slice(0, 8);
-    basename = chars.slice(0, maxBasenameLen).join('') + '-' + shortHash;
-  }
-
-  return normalizePath(`${outputFolder}/${basename}.ai-review.md`);
-}
-
-function hashString(value: string): string {
-  let hash = 2166136261;
-
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
 function buildHashSourceContent(noteContent: string): string {
   const match = noteContent.match(FRONTMATTER_REGEX);
   if (!match) {
@@ -354,7 +345,7 @@ export function buildReviewSourceInfo(
   return {
     noteTitle,
     notePath,
-    outputPath: buildOutputPath(file, outputFolder, sourcePathOverride),
+    outputPath: buildReviewOutputPath(outputFolder, notePath, noteTitle),
     generatedAt: new Date().toISOString(),
     sourceHash: buildSourceHash(notePath, noteContent),
     ...(sourceUrl ? { sourceUrl } : {}),
@@ -1352,10 +1343,13 @@ export async function runReviewPipeline(app: App, file: TFile, options: ReviewPi
   const insufficiency = isClearlyInsufficientInput(modelInput, rawNoteBody);
   if (insufficiency.insufficient) {
     const reason = insufficiency.reason ?? 'Insufficient input for AI review.';
+    const awaitingManualReview = isBackgroundFetchDisabledUrlOnly(modelInput);
     void logOperation(app, {
       timestamp: new Date().toISOString(),
       level: 'WARN',
-      event: 'review_skipped_insufficient_input',
+      event: awaitingManualReview
+        ? 'review_awaiting_manual_review'
+        : 'review_skipped_insufficient_input',
       operationId: options.operationId,
       notePath: file.path,
       provider: options.provider,
@@ -1367,7 +1361,7 @@ export async function runReviewPipeline(app: App, file: TFile, options: ReviewPi
       error: reason,
       retryable: false,
       stage: 'input',
-      errorCode: 'insufficient_input',
+      errorCode: awaitingManualReview ? 'awaiting_manual_review' : 'insufficient_input',
     };
   }
 

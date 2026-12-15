@@ -1,5 +1,10 @@
 import { App, Notice, TFile } from 'obsidian';
-import { getLastUndoableAutoSortRun, markAutoSortRunUndone } from './utils/autoSortHistory';
+import {
+  autoSortIdentityMatches,
+  getLastUndoableAutoSortRun,
+  updateAutoSortRunUndoProgress,
+  type AutoSortUndoProgressUpdate,
+} from './utils/autoSortHistory';
 import { logOperation } from './utils/operationLog';
 import { t } from './i18n';
 
@@ -9,6 +14,7 @@ export interface UndoResult {
   failedCount: number;
   runId: string;
   totalActions: number;
+  remainingCount: number;
 }
 
 function buildRestoredPath(sourcePath: string, existingPaths: Set<string>): string {
@@ -39,12 +45,21 @@ export async function undoLastAutoSortRun(app: App): Promise<UndoResult | null> 
     return null;
   }
 
-  const actions = [...run.actions].reverse();
+  // Only actions that are not yet restored are retryable; successfully
+  // restored actions from earlier attempts must not be moved again.
+  const pending = run.actions
+    .map((action, actionIndex) => ({ action, actionIndex }))
+    .filter(({ action }) => action.restoredAt == null && action.unrestorableReason == null)
+    .reverse();
+
   let restoredCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
+  let unrestorableCount = 0;
   const skipped: string[] = [];
   const failed: string[] = [];
+  const restoredPaths: string[] = [];
+  const progressUpdates: AutoSortUndoProgressUpdate[] = [];
 
   const existingPaths = new Set<string>();
   const vaultFiles = app.vault.getMarkdownFiles();
@@ -52,36 +67,74 @@ export async function undoLastAutoSortRun(app: App): Promise<UndoResult | null> 
     existingPaths.add(f.path);
   }
 
-  for (const action of actions) {
+  for (const { action, actionIndex } of pending) {
     try {
       const destPath = action.destinationPath;
       const sourcePath = action.sourcePath;
 
+      // Pre-identity history is never safe to restore by path. Mark it as a
+      // terminal skip so it cannot block earlier runs on every Undo attempt.
+      if (!action.identity) {
+        skippedCount++;
+        unrestorableCount++;
+        skipped.push(t('notice.undoSkipLegacyRecord', { path: destPath }));
+        progressUpdates.push({ actionIndex, unrestorableReason: 'missing_identity' });
+        continue;
+      }
+
       const destFile = app.vault.getAbstractFileByPath(destPath);
       if (!destFile || !(destFile instanceof TFile)) {
+        // Destination may reappear later, so leave the action unresolved/retryable.
         skippedCount++;
         skipped.push(`Destination not found: ${destPath}`);
         continue;
       }
 
-      const resolvedSourcePath = buildRestoredPath(sourcePath, existingPaths);
-      existingPaths.add(resolvedSourcePath);
+      if (!autoSortIdentityMatches(action.identity, destFile)) {
+        skippedCount++;
+        skipped.push(t('notice.undoSkipIdentityMismatch', { path: destPath }));
+        continue;
+      }
 
+      const resolvedSourcePath = buildRestoredPath(sourcePath, existingPaths);
       await app.fileManager.renameFile(destFile, resolvedSourcePath);
+      existingPaths.add(resolvedSourcePath);
       restoredCount++;
+      restoredPaths.push(sourcePath);
+      progressUpdates.push({ actionIndex, restoredAt: Date.now() });
     } catch (err) {
+      // Transient rename failures also stay retryable.
       failedCount++;
       const msg = err instanceof Error ? err.message : String(err);
       failed.push(`${action.sourcePath}: ${msg}`);
     }
   }
 
-  await markAutoSortRunUndone(app, run.runId);
+  const progress = await updateAutoSortRunUndoProgress(app, run.runId, progressUpdates);
+  const allResolved = progress
+    ? progress.allResolved
+    : pending.length > 0 && restoredCount === pending.length;
+  const resolvedCount = progress?.resolvedCount ?? restoredCount;
+  const totalActions = progress?.totalActions ?? run.actions.length;
+  const remainingCount = progress?.remainingCount ?? Math.max(0, totalActions - resolvedCount - unrestorableCount);
 
-  // Build path map for logging (truncated if large)
-  const restoredPaths = actions.slice(0, restoredCount).map((a) => a.sourcePath);
+  const details = {
+    runId: run.runId,
+    restoredCount,
+    skippedCount,
+    failedCount,
+    remainingCount,
+    unrestorableCount,
+    restoredPaths: restoredPaths.join('; ').slice(0, 500),
+    skippedReasons: skipped.join('; ').slice(0, 500),
+    failedReasons: failed.join('; ').slice(0, 500),
+  };
 
-  if (restoredCount === actions.length) {
+  if (unrestorableCount > 0) {
+    new Notice(t('notice.undoLegacySkipped', { count: unrestorableCount }));
+  }
+
+  if (allResolved) {
     new Notice(t('notice.undoSuccess', { count: restoredCount }));
     void logOperation(app, {
       timestamp: new Date().toISOString(),
@@ -89,29 +142,23 @@ export async function undoLastAutoSortRun(app: App): Promise<UndoResult | null> 
       event: 'auto_sort_undo_completed',
       notePath: run.runId,
       message: `Auto-sort undo completed: ${restoredCount} notes restored`,
-      details: {
-        runId: run.runId,
-        restoredCount,
-        skippedCount,
-        failedCount,
-      },
+      details,
     });
   } else if (restoredCount > 0) {
-    new Notice(t('notice.undoPartial', { restored: restoredCount, skipped: skippedCount }));
+    new Notice(
+      t('notice.undoPartial', {
+        restored: restoredCount,
+        skipped: skippedCount,
+        failed: failedCount,
+      }),
+    );
     void logOperation(app, {
       timestamp: new Date().toISOString(),
       level: 'WARN',
       event: 'auto_sort_undo_partial',
       notePath: run.runId,
-      message: `Auto-sort undo partially completed: ${restoredCount} restored, ${skippedCount} skipped, ${failedCount} failed`,
-      details: {
-        runId: run.runId,
-        restoredCount,
-        skippedCount,
-        failedCount,
-        skippedReasons: skipped.join('; ').slice(0, 500),
-        failedReasons: failed.join('; ').slice(0, 500),
-      },
+      message: `Auto-sort undo partially completed: ${restoredCount} restored, ${skippedCount} skipped (${unrestorableCount} unverifiable), ${failedCount} failed, ${remainingCount} still retryable`,
+      details,
     });
   } else {
     new Notice(t('notice.undoFailed'));
@@ -120,17 +167,17 @@ export async function undoLastAutoSortRun(app: App): Promise<UndoResult | null> 
       level: 'ERROR',
       event: 'auto_sort_undo_failed',
       notePath: run.runId,
-      message: `Auto-sort undo failed: 0 notes restored`,
-      details: {
-        runId: run.runId,
-        restoredCount,
-        skippedCount,
-        failedCount,
-        skippedReasons: skipped.join('; ').slice(0, 500),
-        failedReasons: failed.join('; ').slice(0, 500),
-      },
+      message: `Auto-sort undo restored no notes: ${unrestorableCount} unverifiable, ${remainingCount} still retryable`,
+      details,
     });
   }
 
-  return { restoredCount, skippedCount, failedCount, runId: run.runId, totalActions: actions.length };
+  return {
+    restoredCount,
+    skippedCount,
+    failedCount,
+    runId: run.runId,
+    totalActions,
+    remainingCount,
+  };
 }
